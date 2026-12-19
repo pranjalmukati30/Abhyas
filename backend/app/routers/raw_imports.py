@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.services import storage
 from app.database import get_db
 from app.models import PaperModel
 from app.schemas import UploadedPaperSchema
@@ -177,15 +178,20 @@ def finish_import(import_id: str, body: FinishImport, db: Session = Depends(get_
             "subjectCounts":{sub:sum(q["subject"]==sub for q in questions) for sub in SUBJECTS},
             "typeCounts":dict(Counter(q["type"] for q in questions)),
         }
+        storage.publish(paper_id, f"pdfs/{paper_id}.pdf")
         saved = _persist_parsed_paper(db, payload, f"pdfs/{paper_id}.pdf")
         result = serialize_paper(saved)
     except Exception as exc:
         db.rollback()
+        storage.remove(paper_id, f"pdfs/{paper_id}.pdf")
         shutil.rmtree(target_folder, ignore_errors=True)
         target_pdf.unlink(missing_ok=True)
         raise HTTPException(422, f"Could not save question paper: {exc}") from exc
     # Keep the staged draft available if save fails. Remove only after successful commit.
     shutil.rmtree(folder, ignore_errors=True)
+    if storage.cloud():
+        shutil.rmtree(target_folder, ignore_errors=True)
+        target_pdf.unlink(missing_ok=True)
     return result
 
 
@@ -224,14 +230,16 @@ def extract_source_key(paper_id: str, db: Session = Depends(get_db)):
     if not paper or not paper.stored_file_path:
         raise HTTPException(404, "Original PDF is unavailable. Upload the answer key separately.")
     source = (settings.storage_root / paper.stored_file_path).resolve()
-    if not source.is_relative_to(settings.storage_root.resolve()) or not source.is_file():
+    if not source.is_relative_to(settings.storage_root.resolve()):
         raise HTTPException(404, "Original PDF is unavailable.")
     try:
-        with fitz.open(source) as doc:
+        with fitz.open(stream=storage.read(paper.stored_file_path), filetype="pdf") as doc:
             result = inspect_pdf(doc, "PHYSICS")
         warnings = result["warnings"]
         if not result["entries"]:
             warnings.append("No answer key detected in the original PDF. Upload a separate image or enter answers manually.")
         return {"entries":result["entries"], "warnings":warnings}
+    except FileNotFoundError:
+        raise HTTPException(404, "Original PDF is unavailable.")
     except Exception as exc:
         raise HTTPException(422, f"Could not extract answer key: {exc}") from exc

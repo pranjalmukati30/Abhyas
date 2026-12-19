@@ -5,7 +5,9 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from app.services import storage
+import mimetypes
 
 from app.config import settings
 from app.database import Base, engine
@@ -16,6 +18,8 @@ from app.routers import attempts, papers, tests, raw_imports
 async def lifespan(_: FastAPI):
     # Ensure local storage directories exist
     _ = settings.storage_root
+    if storage.cloud() and not all((settings.AWS_ENDPOINT_URL_S3, settings.AWS_ACCESS_KEY_ID, settings.AWS_SECRET_ACCESS_KEY, settings.S3_BUCKET_NAME)):
+        raise RuntimeError("Missing S3 storage configuration")
     if settings.AUTO_CREATE_TABLES:
         Base.metadata.create_all(bind=engine)
     yield
@@ -62,7 +66,14 @@ def serve_question_image(paper_id: str, filename: str):
 
     images_root = (settings.storage_root / "images").resolve()
     target_path = (images_root / safe_paper / safe_file).resolve()
-    if not target_path.is_relative_to(images_root) or not target_path.is_file():
+    if not target_path.is_relative_to(images_root):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
 
+    if storage.cloud():
+        try:
+            return Response(storage.read(f"images/{safe_paper}/{safe_file}"), media_type=mimetypes.guess_type(safe_file)[0] or "application/octet-stream")
+        except FileNotFoundError:
+            raise HTTPException(404, "Image not found.")
+    if not target_path.is_file():
+        raise HTTPException(404, "Image not found.")
     return FileResponse(target_path)

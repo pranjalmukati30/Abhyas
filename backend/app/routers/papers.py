@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import settings
+from app.services import storage
 from app.database import get_db
 from app.models import ComprehensionGroupModel, PaperModel, QuestionModel, TestConfigModel, ExamAttemptModel
 from app.schemas import ParseSummarySchema, ParseTextRequest, UploadedPaperSchema
@@ -231,8 +232,18 @@ async def upload_paper_file(file: UploadFile = File(...), db: Session = Depends(
     )
 
     if summary["valid"] and summary["paper"]:
-        saved = _persist_parsed_paper(db, summary["paper"], stored_file_path=stored_rel_path)
+        try:
+            storage.publish(paper_id, stored_rel_path)
+            saved = _persist_parsed_paper(db, summary["paper"], stored_file_path=stored_rel_path)
+        except Exception:
+            db.rollback()
+            storage.remove(paper_id, stored_rel_path)
+            raise
         summary["paper"] = serialize_paper(saved).model_dump()
+        if storage.cloud():
+            if stored_rel_path:
+                (settings.storage_root / stored_rel_path).unlink(missing_ok=True)
+            shutil.rmtree(images_dir / paper_id, ignore_errors=True)
     else:
         # Clean up unused stored files when validation fails
         if stored_rel_path:
@@ -256,6 +267,7 @@ def delete_paper(paper_id: str, db: Session = Depends(get_db)):
     db.delete(paper)
     db.commit()
 
+    storage.remove(paper_id, stored_path)
     # Best-effort confined cleanup of stored PDF and extracted images
     if stored_path:
         target_pdf = (settings.storage_root / stored_path).resolve()
